@@ -41,9 +41,7 @@ public sealed record InitializeResult(int ProtocolVersion);
 
 public enum BackendKind
 {
-    WindowsTauClientServer,
-    // Linux,
-    // Not supported yet.
+    WindowsTauCli,
 }
 
 public sealed record BackendModel(string ModelId, string Fingerprint);

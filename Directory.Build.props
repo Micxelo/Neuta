@@ -9,6 +9,6 @@
     <InformationalVersion>$(Version)</InformationalVersion>
 
     <UseArtifactsOutput>true</UseArtifactsOutput>
-	 <ArtifactsPath>$(MSBuildThisFileDirectory).artifacts</ArtifactsPath>
+  <ArtifactsPath>$(MSBuildThisFileDirectory).artifacts</ArtifactsPath>
   </PropertyGroup>
 </Project>

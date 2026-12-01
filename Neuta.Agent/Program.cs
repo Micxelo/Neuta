@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Text;
+using Neuta.Protocol;
 
 namespace Neuta.Agent;
 
@@ -33,8 +34,18 @@ internal class Program
 
         try
         {
-            using var input = new StreamReader(Console.OpenStandardInput(), utf8, detectEncodingFromByteOrderMarks: false);
-            using var output = new StreamWriter(Console.OpenStandardOutput(), utf8) { NewLine = "\n", AutoFlush = true };
+            root = Path.GetFullPath(root);
+            Directory.CreateDirectory(root);
+            INeutrinoBackend backend = OperatingSystem.IsWindows()
+                ? new NeutrinoBackends.WindowsNeutrinoBackend()
+                : OperatingSystem.IsLinux()
+                    ? new NeutrinoBackends.LinuxNeutrinoBackend()
+                    : throw new PlatformNotSupportedException("Neuta.Agent currently runs on Windows and Linux.");
+
+            using Stream input = Console.OpenStandardInput();
+            using Stream output = Console.OpenStandardOutput();
+            var session = new AgentSession(root, backend, new NdjsonReader(input), new NdjsonWriter(output));
+            await session.RunAsync();
 
             return 0;
         }
