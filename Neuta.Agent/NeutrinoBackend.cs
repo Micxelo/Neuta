@@ -3,7 +3,7 @@ using Neuta.Protocol;
 
 namespace Neuta.Agent;
 
-internal interface INeutrinoBackend
+internal interface INeutrinoBackend : IAsyncDisposable
 {
     Task<ConfiguredBackend> ConfigureAsync(ConfigureBackendParameters parameters, CancellationToken cancellationToken);
 
@@ -11,7 +11,8 @@ internal interface INeutrinoBackend
         CancellationToken cancellationToken);
 }
 
-internal sealed record ConfiguredBackend(NeutrinoInstallation Installation, ConfigureBackendResult Result, int JobTimeoutMs);
+internal sealed record ConfiguredBackend(
+    NeutrinoInstallation Installation, ConfigureBackendResult Result, int JobTimeoutMs, int StartupTimeoutMs);
 
 internal sealed class NeutrinoInstallation(string root)
 {

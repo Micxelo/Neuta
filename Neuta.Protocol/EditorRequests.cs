@@ -35,7 +35,8 @@ public sealed record InitializeParameters(int ProtocolVersion);
 public sealed record ConfigureBackendParameters(
     string InstallationDirectory,
     int StartupTimeoutMs = ProtocolConstants.DefaultStartupTimeoutMs,
-    int JobTimeoutMs = ProtocolConstants.DefaultJobTimeoutMs)
+    int JobTimeoutMs = ProtocolConstants.DefaultJobTimeoutMs,
+    BackendKind? Backend = null)
 {
     public void Validate()
     {

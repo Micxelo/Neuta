@@ -42,6 +42,7 @@ public sealed record InitializeResult(int ProtocolVersion);
 public enum BackendKind
 {
     WindowsTauCli,
+    WindowsTauClientServer,
 }
 
 public sealed record BackendModel(string ModelId, string Fingerprint);

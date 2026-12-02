@@ -36,7 +36,7 @@ internal class Program
         {
             root = Path.GetFullPath(root);
             Directory.CreateDirectory(root);
-            INeutrinoBackend backend = OperatingSystem.IsWindows()
+            await using INeutrinoBackend backend = OperatingSystem.IsWindows()
                 ? new NeutrinoBackends.WindowsNeutrinoBackend()
                 : OperatingSystem.IsLinux()
                     ? new NeutrinoBackends.LinuxNeutrinoBackend()

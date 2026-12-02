@@ -22,25 +22,27 @@ internal sealed class WindowsNeutrinoBackend : INeutrinoBackend
         ["verbose"] = "-t"
     };
 
+    private static readonly IReadOnlyDictionary<string, string> ClientOptions = TauOptions
+        .Where(pair => pair.Key is "threads" or "transpose" or "supportModelId" or "device" or "gpuId" or "verbose")
+        .ToDictionary();
+
+    private readonly WindowsTauServer server = new();
+
     public async Task<ConfiguredBackend> ConfigureAsync(ConfigureBackendParameters parameters, CancellationToken cancellationToken)
     {
-        var installation = new NeutrinoInstallation(parameters.InstallationDirectory);
-        string engine = installation.Executable("neutrino");
-        string converter = installation.Executable("musicXMLtoLabel");
-        if (!File.Exists(engine) || !File.Exists(converter) || !Directory.Exists(installation.Models))
-            throw new AgentException(ProtocolErrorCodes.InvalidInstallation,
-                "Expected bin/neutrino.exe, bin/musicXMLtoLabel.exe and a model directory.");
+        BackendKind kind = parameters.Backend ?? BackendKind.WindowsTauCli;
+        if (kind is not (BackendKind.WindowsTauCli or BackendKind.WindowsTauClientServer))
+            throw new AgentException(ProtocolErrorCodes.UnsupportedOption, "The requested Windows backend is unsupported.");
 
-        // check if Tau CLI accepts the required options
-        // Tau v3.2.2 prints its help and exits with code 1
-        string help = await EngineProcess.RunAsync(installation, engine, ["-h"], "configureBackend", cancellationToken, acceptedExitCode: 1);
-        var flags = help.Split('\n', StringSplitOptions.RemoveEmptyEntries)
-            .Select(line => line.Trim().Split((char[]?)null, 2, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault())
-            .ToHashSet(StringComparer.Ordinal);
-        string[] requiredFlags = ["-i", "-p", "--skip-timing", "--skip-f0", "--skip-melspec", "--skip-wav"];
-        if (!help.Contains("NEUTRINO - Tau", StringComparison.Ordinal) || !requiredFlags.All(flags.Contains))
+        bool useClient = kind == BackendKind.WindowsTauClientServer;
+        var installation = new NeutrinoInstallation(parameters.InstallationDirectory);
+        string converter = installation.Executable("musicXMLtoLabel");
+        string[] executables = useClient
+            ? [converter, installation.Executable("neutrino_client"), installation.Executable("neutrino_server")]
+            : [converter, installation.Executable("neutrino")];
+        if (!executables.All(File.Exists) || !Directory.Exists(installation.Models))
             throw new AgentException(ProtocolErrorCodes.InvalidInstallation,
-                "This installation does not expose the required standalone Tau CLI options.");
+                $"Expected {string.Join(", ", executables.Select(Path.GetFileName))} in bin and a model directory.");
 
         var models = new List<BackendModel>();
         foreach (string directory in Directory.EnumerateDirectories(installation.Models).Order(StringComparer.OrdinalIgnoreCase))
@@ -50,7 +52,7 @@ internal sealed class WindowsNeutrinoBackend : INeutrinoBackend
             if (!files.All(file => file.Exists && file.Length > 0))
                 continue;
 
-            // inspect metadata at configure time without reading gigabytes of model weights.
+            // inspect metadata at configure time without reading gigabytes of model weights
             string stamp = string.Join('\n', files.Select(file => FormattableString.Invariant($"{file.Name}:{file.Length}:{file.LastWriteTimeUtc.Ticks}")));
             string infoPath = Path.Combine(directory, "info.toml");
             if (File.Exists(infoPath))
@@ -62,16 +64,47 @@ internal sealed class WindowsNeutrinoBackend : INeutrinoBackend
             throw new AgentException(ProtocolErrorCodes.InvalidInstallation, "No complete Tau voice models were found.");
 
         using var fingerprint = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        foreach (string executable in new[] { engine, converter })
+        foreach (string executable in executables.Skip(1).Append(converter))
         {
             await using FileStream file = File.OpenRead(executable);
             fingerprint.AppendData(await SHA256.HashDataAsync(file, cancellationToken));
         }
 
-        var result = new ConfigureBackendResult(Guid.NewGuid().ToString("N"), BackendKind.WindowsTauCli,
+        IReadOnlyDictionary<string, string> options;
+        if (useClient)
+        {
+            await server.RunAsync(installation, useGpu: null, ["help"], "configureBackend",
+                parameters.StartupTimeoutMs, cancellationToken);
+            options = ClientOptions;
+        }
+        else
+        {
+            options = await ReadCliOptionsAsync(installation, cancellationToken);
+        }
+
+        var result = new ConfigureBackendResult(Guid.NewGuid().ToString("N"), kind,
             Convert.ToHexString(fingerprint.GetHashAndReset()), models, Enum.GetValues<JobOperation>(),
-            TauOptions.Where(pair => flags.Contains(pair.Value)).ToDictionary());
-        return new ConfiguredBackend(installation, result, parameters.JobTimeoutMs);
+            options, Port: useClient ? WindowsTauServer.Port : null);
+        return new ConfiguredBackend(installation, result, parameters.JobTimeoutMs, parameters.StartupTimeoutMs);
+    }
+
+    public ValueTask DisposeAsync() => server.DisposeAsync();
+
+    private static async Task<IReadOnlyDictionary<string, string>> ReadCliOptionsAsync(NeutrinoInstallation installation,
+        CancellationToken cancellationToken)
+    {
+        // Tau v3.2.2 prints its help and exits with code 1
+        string help = await EngineProcess.RunAsync(installation, installation.Executable("neutrino"), ["-h"],
+            "configureBackend", cancellationToken, acceptedExitCode: 1);
+        var flags = help.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.Trim().Split((char[]?)null, 2, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault())
+            .ToHashSet(StringComparer.Ordinal);
+        string[] requiredFlags = ["-i", "-p", "--skip-timing", "--skip-f0", "--skip-melspec", "--skip-wav"];
+        if (!help.Contains("NEUTRINO - Tau", StringComparison.Ordinal) || !requiredFlags.All(flags.Contains))
+            throw new AgentException(ProtocolErrorCodes.InvalidInstallation,
+                "This installation does not expose the required standalone Tau CLI options.");
+
+        return TauOptions.Where(pair => flags.Contains(pair.Value)).ToDictionary();
     }
 
     public async Task<JobResult> ExecuteAsync(ConfiguredBackend configuration, SubmitParameters job, JobWorkspace workspace,
@@ -79,6 +112,7 @@ internal sealed class WindowsNeutrinoBackend : INeutrinoBackend
     {
         JobOperationContract contract = JobOperationContract.For(job.Operation);
         var installation = configuration.Installation;
+        bool useClient = configuration.Result.Backend == BackendKind.WindowsTauClientServer;
         string FullLabel() => workspace.FilePath(ArtifactNames.FullLabel);
         string TimingLabel() => workspace.FilePath(ArtifactNames.TimingLabel);
 
@@ -106,6 +140,8 @@ internal sealed class WindowsNeutrinoBackend : INeutrinoBackend
             ModelDirectory(configuration, job.ModelId!)
         };
         AddOptions(arguments, configuration, job.Options);
+        if (useClient && job.Options?.Device == InferenceDevice.Gpu && job.Options.Verbose != true)
+            arguments.Add("-t"); // required to confirm that the requested GPU index was applied
 
         if (job.Operation is JobOperation.PrepareTrack or JobOperation.PredictTiming)
         {
@@ -182,11 +218,38 @@ internal sealed class WindowsNeutrinoBackend : INeutrinoBackend
             SampleFrames = audio.SampleFrames
         };
 
-        Task<string> RunAsync(string name) => EngineProcess.RunAsync(installation, installation.Executable("neutrino"),
-            arguments, name, cancellationToken);
+        async Task<string> RunAsync(string name)
+        {
+            if (!useClient)
+                return await EngineProcess.RunAsync(installation, installation.Executable("neutrino"),
+                    arguments, name, cancellationToken);
+
+            bool useGpu = job.Options?.Device is InferenceDevice.BestGpu or InferenceDevice.Gpu;
+            string output = await server.RunAsync(installation, useGpu, arguments, name,
+                configuration.StartupTimeoutMs, cancellationToken);
+            if (job.Options?.Device == InferenceDevice.Gpu && ReadGpuId(output) != job.Options.GpuId)
+                throw new AgentException(ProtocolErrorCodes.EngineOptionNotApplied,
+                    $"NEUTRINO Server did not use GPU {job.Options.GpuId}.", name);
+
+            return output;
+        }
 
         JobResult PhraseResult(string file) => new(contract.OutputFiles, file, phrase.StartFrame,
             ProtocolConstants.F0FramePeriod100ns, phrase.FrameCount);
+    }
+
+    private static int? ReadGpuId(string output)
+    {
+        foreach (string line in output.Split('\n'))
+        {
+            string[] fields = line.Split(':', 2, StringSplitOptions.TrimEntries);
+            if (fields.Length == 2 && fields[0] == "gpu id" &&
+                int.TryParse(fields[1].Split(' ', 2)[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int id))
+            {
+                return id;
+            }
+        }
+        return null;
     }
 
     private static string ModelDirectory(ConfiguredBackend configuration, string id)
@@ -215,8 +278,8 @@ internal sealed class WindowsNeutrinoBackend : INeutrinoBackend
             Add("device");
         if (options.Device == InferenceDevice.Gpu)
             AddNumber("gpuId", options.GpuId);
-        AddNumber("sampleRate", options.SampleRate);
-        AddNumber("bitDepth", options.BitDepth);
+        AddWavFormat("sampleRate", options.SampleRate, 48_000);
+        AddWavFormat("bitDepth", options.BitDepth, 16);
         if (options.Verbose == true)
             Add("verbose");
 
@@ -226,10 +289,17 @@ internal sealed class WindowsNeutrinoBackend : INeutrinoBackend
                 Add(option, number.ToString(CultureInfo.InvariantCulture));
         }
 
+        void AddWavFormat(string option, int? value, int legacyDefault)
+        {
+            // older servers use a fixed WAV format
+            if (configuration.Result.Backend != BackendKind.WindowsTauClientServer || value != legacyDefault)
+                AddNumber(option, value);
+        }
+
         void Add(string option, string? value = null)
         {
             if (!configuration.Result.OptionMappings.TryGetValue(option, out string? flag))
-                throw new AgentException(ProtocolErrorCodes.UnsupportedOption, $"This Tau CLI does not support '{option}'.");
+                throw new AgentException(ProtocolErrorCodes.UnsupportedOption, $"The configured Tau backend does not support '{option}'.");
             arguments.Add(flag);
             if (value is not null)
                 arguments.Add(value);

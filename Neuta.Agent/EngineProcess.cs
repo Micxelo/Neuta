@@ -14,16 +14,7 @@ internal static class EngineProcess
     {
         cancellationToken.ThrowIfCancellationRequested();
         
-        using var process = new Process { StartInfo = installation.CreateStartInfo(executable, arguments) };
-        try
-        {
-            process.Start();
-        }
-        catch (Win32Exception ex)
-        {
-            throw new AgentException(new ProtocolError(
-                ProtocolErrorCodes.BackendStartFailed, ex.Message, stage, NativeErrorCode: ex.NativeErrorCode));
-        }
+        using Process process = Start(installation.CreateStartInfo(executable, arguments), stage);
 
         try
         {
@@ -42,16 +33,35 @@ internal static class EngineProcess
         }
         finally
         {
-            if (!process.HasExited)
-            {
-                try { process.Kill(entireProcessTree: true); }
-                catch (InvalidOperationException) when (process.HasExited) { }
-                await process.WaitForExitAsync();
-            }
+            await KillIfRunningAsync(process);
         }
     }
 
-    private static async Task<string> ReadTailAsync(StreamReader reader, CancellationToken cancellationToken)
+    public static Process Start(ProcessStartInfo info, string stage)
+    {
+        try
+        {
+            return Process.Start(info) ?? throw new AgentException(ProtocolErrorCodes.BackendStartFailed,
+                $"Could not start {Path.GetFileName(info.FileName)}.", stage);
+        }
+        catch (Win32Exception ex)
+        {
+            throw new AgentException(new ProtocolError(
+                ProtocolErrorCodes.BackendStartFailed, ex.Message, stage, NativeErrorCode: ex.NativeErrorCode));
+        }
+    }
+
+    public static async Task KillIfRunningAsync(Process process)
+    {
+        if (!process.HasExited)
+        {
+            try { process.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) when (process.HasExited) { }
+            await process.WaitForExitAsync();
+        }
+    }
+
+    public static async Task<string> ReadTailAsync(StreamReader reader, CancellationToken cancellationToken = default)
     {
         var tail = new StringBuilder();
         var buffer = new char[4096];
